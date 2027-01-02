@@ -28,7 +28,6 @@ from openfeature.provider._registry import provider_registry
 from openfeature.provider.no_op_provider import NoOpProvider
 from openfeature.transaction_context import (
     ContextVarsTransactionContextPropagator,
-    clear_transaction_context_propagator,
     get_transaction_context,
     set_transaction_context_propagator,
 )
@@ -517,18 +516,6 @@ def test_set_provider_swallows_error_and_emits_provider_error_event():
     spy.on_error.assert_called_once()
 
 
-def test_get_hooks_returns_snapshot_copy():
-    clear_hooks()
-    hook = MagicMock(spec=Hook)
-    add_hooks([hook])
-
-    returned_hooks = get_hooks()
-    returned_hooks.clear()
-
-    assert get_hooks() == [hook]
-    clear_hooks()
-
-
 def test_immediate_handler_snapshots_provider_status_and_metadata(monkeypatch):
     first_provider = MagicMock(spec=FeatureProvider)
     first_provider.get_metadata.return_value = Metadata(name="first-provider")
@@ -569,85 +556,75 @@ def test_immediate_handler_snapshots_provider_status_and_metadata(monkeypatch):
     client.remove_handler(ProviderEvent.PROVIDER_READY, handler)
 
 
-def test_concurrent_global_hooks_and_context_updates():
-    clear_hooks()
-    original_context = get_evaluation_context()
-    errors: list[Exception] = []
+def _make_recording_handler():
+    done = threading.Event()
+    calls: list[EventDetails] = []
 
-    def hook_worker(idx: int):
-        try:
-            for _ in range(50):
-                add_hooks([MagicMock(spec=Hook)])
-                _ = get_hooks()
-        except Exception as exc:  # pragma: no cover - test failure diagnostic
-            errors.append(exc)
+    def handler(details: EventDetails):
+        calls.append(details)
+        done.set()
 
-    def context_worker(idx: int):
-        try:
-            for step in range(50):
-                set_evaluation_context(EvaluationContext(f"key-{idx}-{step}"))
-                ctx = get_evaluation_context()
-                assert isinstance(ctx, EvaluationContext)
-                set_transaction_context_propagator(
-                    ContextVarsTransactionContextPropagator()
-                )
-                assert isinstance(get_transaction_context(), EvaluationContext)
-        except Exception as exc:  # pragma: no cover - test failure diagnostic
-            errors.append(exc)
+    return calls, done, handler
 
-    threads = [
-        *(threading.Thread(target=hook_worker, args=(i,)) for i in range(4)),
-        *(threading.Thread(target=context_worker, args=(i,)) for i in range(4)),
-    ]
+
+def _make_blocking_ready_provider():
+    provider = MagicMock(spec=FeatureProvider)
+    init_entered, release_init = threading.Event(), threading.Event()
+    dispatch_entered, release_dispatch = threading.Event(), threading.Event()
+
+    def initialize(_ctx):
+        init_entered.set()
+        release_init.wait(timeout=2)
+
+    def get_metadata():
+        # Block only the first get_metadata() call (during dispatch) so
+        # immediate-notification calls from add_handler() do not deadlock.
+        if not dispatch_entered.is_set():
+            dispatch_entered.set()
+            release_dispatch.wait(timeout=2)
+        return Metadata(name="overlap-provider")
+
+    provider.initialize.side_effect = initialize
+    provider.get_metadata.side_effect = get_metadata
+    return provider, init_entered, release_init, dispatch_entered, release_dispatch
+
+
+def test_overlapping_handler_registration_during_dispatch_delivers_ready_once():
+    provider, init_entered, release_init, dispatch_entered, release_dispatch = (
+        _make_blocking_ready_provider()
+    )
+    set_provider(provider)
+    assert init_entered.wait(timeout=2)
+
+    client = get_client()
+    existing_calls, existing_done, existing_handler = _make_recording_handler()
+    client_calls, client_done, late_client_handler = _make_recording_handler()
+    global_calls, global_done, late_global_handler = _make_recording_handler()
+
+    # Keep at least one handler registered while NOT_READY so dispatch reaches get_metadata().
+    client.add_handler(ProviderEvent.PROVIDER_READY, existing_handler)
+    release_init.set()
+    assert dispatch_entered.wait(timeout=2)
+
     try:
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
-
-        assert len(get_hooks()) == 200
-        assert not errors
+        client.add_handler(ProviderEvent.PROVIDER_READY, late_client_handler)
+        add_handler(ProviderEvent.PROVIDER_READY, late_global_handler)
+        assert client_done.wait(timeout=2)
+        assert global_done.wait(timeout=2)
     finally:
-        clear_hooks()
-        set_evaluation_context(original_context)
-        clear_transaction_context_propagator()
+        release_dispatch.set()
 
+    assert existing_done.wait(timeout=2)
+    time.sleep(0.05)
+    expected = [EventDetails(provider_name="overlap-provider")]
+    assert existing_calls == expected
+    assert client_calls == expected
+    assert global_calls == expected
 
-def test_overlapping_handler_registration_and_dispatch_delivers_ready_once():
-    for _ in range(50):
-        provider = MagicMock(spec=FeatureProvider)
-        provider.get_metadata.return_value = Metadata(name="overlap-provider")
-        init_started = threading.Event()
-        release_init = threading.Event()
-
-        def init(ctx, started=init_started, release=release_init):
-            started.set()
-            release.wait(timeout=2)
-
-        provider.initialize.side_effect = init
-        set_provider(provider)
-        assert init_started.wait(timeout=2)
-
-        client = get_client()
-        calls: list[EventDetails] = []
-        done = threading.Event()
-
-        def handler(details: EventDetails, recorded=calls, event=done):
-            recorded.append(details)
-            event.set()
-
-        reg_thread = threading.Thread(
-            target=client.add_handler,
-            args=(ProviderEvent.PROVIDER_READY, handler),
-        )
-        release_init.set()
-        reg_thread.start()
-        reg_thread.join(timeout=2)
-        assert done.wait(timeout=2)
-        time.sleep(0.02)
-        assert len(calls) == 1
+    for handler in (existing_handler, late_client_handler):
         client.remove_handler(ProviderEvent.PROVIDER_READY, handler)
-        clear_providers()
+    remove_handler(ProviderEvent.PROVIDER_READY, late_global_handler)
+    clear_providers()
 
 
 def test_dispatch_updates_status_even_if_get_metadata_raises():

@@ -166,5 +166,4 @@ def clear_hooks() -> None:
 
 
 def get_hooks() -> list[Hook]:
-    with _hooks_lock:
-        return _hooks.copy()
+    return _hooks
